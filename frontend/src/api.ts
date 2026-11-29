@@ -4,7 +4,7 @@ declare global {
   }
 }
 
-const DEFAULT_RENDER_BACKEND = 'https://pw-teacher-annotation-studio-api.onrender.com';
+const DEFAULT_RENDER_BACKEND = 'https://pw-teacher-annotation-studio.onrender.com';
 
 export function getBackendBaseUrl(): string {
   const winOverride =

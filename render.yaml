@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: pw-teacher-annotation-studio-api
+    name: pw-teacher-annotation-studio
     runtime: python
     rootDir: backend
     plan: free
