@@ -4,26 +4,39 @@ declare global {
   }
 }
 
+const DEFAULT_RENDER_BACKEND = 'https://pw-teacher-annotation-studio-api.onrender.com';
+
+export function getBackendBaseUrl(): string {
+  const winOverride =
+    typeof window !== 'undefined' && window.__BACKEND_URL__ ? window.__BACKEND_URL__.trim() : '';
+  if (winOverride) {
+    return winOverride.replace(/\/+$/, '');
+  }
+
+  const envBackend = ((import.meta as any).env?.VITE_BACKEND_URL || '').trim();
+  if (envBackend) {
+    return envBackend.replace(/\/+$/, '');
+  }
+
+  const isLocalhost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+  if (!isLocalhost && (import.meta as any).env?.PROD) {
+    return DEFAULT_RENDER_BACKEND;
+  }
+
+  return '';
+}
+
 export function apiUrl(path: string): string {
   if (path.startsWith('http://') || path.startsWith('https://')) {
     return path;
   }
 
-  const envBackend = (import.meta as any).env?.VITE_BACKEND_URL;
-  const customBackend = (typeof window !== 'undefined' && window.__BACKEND_URL__) || envBackend;
-
-  if (customBackend) {
-    const base = customBackend.replace(/\/+$/, '');
-    const cleanPath = path.startsWith('/') ? path : `/${path}`;
-    return `${base}${cleanPath}`;
-  }
-
-  if (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')) {
-    const tunnel = 'https://trance-communications-deputy-bus.trycloudflare.com';
-    return `${tunnel}${path}`;
-  }
-
-  return path;
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getBackendBaseUrl();
+  return base ? `${base}${cleanPath}` : cleanPath;
 }
 
 export async function parseJsonResponse<T = any>(res: Response): Promise<T> {
@@ -31,7 +44,7 @@ export async function parseJsonResponse<T = any>(res: Response): Promise<T> {
   if (!rawText || !rawText.trim()) {
     if (!res.ok) {
       throw new Error(
-        `Backend returned an empty error response (HTTP ${res.status}). Make sure the FastAPI server is running on port 8000.`
+        `Backend returned an empty error response (HTTP ${res.status}). Please verify that the FastAPI backend is running and reachable.`
       );
     }
     throw new Error('Server returned an empty response instead of JSON.');

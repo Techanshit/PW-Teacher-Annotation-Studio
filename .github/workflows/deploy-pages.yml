@@ -38,6 +38,7 @@ jobs:
       - name: Build Vite frontend
         env:
           VITE_BASE: /PW-Teacher-Annotation-Studio/
+          VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL }}
         run: npm run build
 
       - name: Setup Pages
