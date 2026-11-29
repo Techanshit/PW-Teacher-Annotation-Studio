@@ -1,0 +1,18 @@
+# Environment & secrets
+.env
+backend/.env
+
+# Python
+backend/.venv/
+__pycache__/
+*.py[cod]
+
+# Generated job artifacts
+backend/jobs/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS
+.DS_Store
