@@ -57,6 +57,9 @@ def _build_render_html(
 <head>
 <meta charset="utf-8" />
 <link rel="stylesheet" href="{katex_css_uri}" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=Kalam:wght@700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
 <script src="{katex_js_uri}"></script>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -65,7 +68,7 @@ def _build_render_html(
     height: {height}px;
     overflow: hidden;
     background: #ffffff;
-    font-family: 'Bradley Hand', 'Chalkboard SE', 'Noteworthy', cursive, sans-serif;
+    font-family: 'Kalam', 'Caveat', 'Chalkboard SE', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }}
   #stage {{
     position: relative;
@@ -99,25 +102,33 @@ def _build_render_html(
   .ann-box {{
     position: absolute;
     transform-origin: left top;
-    line-height: 1.25;
+    line-height: 1.45;
     white-space: nowrap;
+    padding: 4px 11px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(226, 232, 240, 0.9);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+    display: inline-flex;
+    align-items: center;
   }}
   .ann-text {{
-    font-family: 'Bradley Hand', 'Chalkboard SE', 'Noteworthy', cursive, sans-serif;
-    font-weight: 600;
+    font-family: 'Kalam', 'Caveat', 'Chalkboard SE', -apple-system, sans-serif;
+    font-weight: 700;
     letter-spacing: 0.2px;
   }}
   .ann-equation {{
-    font-weight: 500;
+    font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
+    font-weight: 600;
   }}
   .ann-equation .katex {{
-    font-size: 1em;
+    font-size: 1.05em;
   }}
   .pen-stylus {{
     position: absolute;
     width: 28px;
     height: 28px;
-    transform: translate(-2px, -26px);
+    transform: translate(-3px, -24px);
     pointer-events: none;
     z-index: 50;
     filter: drop-shadow(0 2px 3px rgba(0,0,0,0.28));
@@ -145,6 +156,66 @@ function easeOutCubic(t) {{
   return 1 - Math.pow(1 - t, 3);
 }}
 
+function renderCleanMathOrText(el, ann) {{
+  let raw = (ann.content || '').trim();
+  let s = raw.replace(/`/g, '');
+  // Normalize unslashed sqrt: convert bare sqrt(...) or sqrt{{...}} to \\sqrt{{...}} without duplicating backslashes
+  s = s.replace(/\\\\+sqrt/g, '\\\\sqrt');
+  s = s.replace(/(^|[^\\\\])sqrt\\s*([\\(\\{{])/g, '$1\\\\sqrt$2');
+  s = s.replace(/(^|[^\\\\])sqrt\\s+([0-9a-zA-Z]+)/g, '$1\\\\sqrt{{$2}}');
+  s = s.replace(/\\\\+sqrt/g, '\\\\sqrt');
+  s = s.replace(/(\\d+)\\s*\\*\\s*(\\d+)/g, '$1 \\\\times $2');
+
+  const hasMath = ann.type === 'equation' || /[=\\\\^_{{}}]|\\\\b(sqrt|frac|times|pm)\\\\b/i.test(s);
+
+  if (hasMath && window.katex) {{
+    try {{
+      window.katex.render(s, el, {{
+        throwOnError: false,
+        displayMode: false,
+      }});
+      if (!el.querySelector('.katex-error')) {{
+        return;
+      }}
+    }} catch (e) {{}}
+  }}
+
+  // High-legibility Unicode fallback (guarantees real √ symbol and strips raw LaTeX tags)
+  let clean = s;
+  clean = clean.replace(/\\\\sqrt\\{{([^}}]+)\\}}/g, '√($1)');
+  clean = clean.replace(/\\\\sqrt\\(([^)]+)\\)/g, '√($1)');
+  clean = clean.replace(/\\\\bsqrt\\{{([^}}]+)\\}}/g, '√($1)');
+  clean = clean.replace(/\\\\bsqrt\\(([^)]+)\\)/g, '√($1)');
+  clean = clean.replace(/\\\\bsqrt\\s+([0-9a-zA-Z]+)/g, '√$1');
+  clean = clean.replace(/\\\\times/g, '×');
+  clean = clean.replace(/\\\\cdot/g, '·');
+  clean = clean.replace(/\\\\pm/g, '±');
+  clean = clean.replace(/\\\\approx/g, '≈');
+  clean = clean.replace(/\\\\neq/g, '≠');
+  clean = clean.replace(/\\\\le\\\\b/g, '≤');
+  clean = clean.replace(/\\\\ge\\\\b/g, '≥');
+  clean = clean.replace(/\\\\pi\\\\b/g, 'π');
+  clean = clean.replace(/\\\\theta\\\\b/g, 'θ');
+  clean = clean.replace(/\\\\quad/g, '  ');
+  clean = clean.replace(/\\\\qquad/g, '    ');
+  clean = clean.replace(/\\\\[,;!]/g, ' ');
+  clean = clean.replace(/\\\\text\\{{([^}}]+)\\}}/g, '$1');
+  clean = clean.replace(/\\\\mathrm\\{{([^}}]+)\\}}/g, '$1');
+  clean = clean.replace(/\\\\mathbf\\{{([^}}]+)\\}}/g, '$1');
+  clean = clean.replace(/\\^2\\\\b/g, '²');
+  clean = clean.replace(/\\^3\\\\b/g, '³');
+  clean = clean.replace(/\\^0\\\\b/g, '⁰');
+  clean = clean.replace(/\\^1\\\\b/g, '¹');
+  clean = clean.replace(/_1\\\\b/g, '₁');
+  clean = clean.replace(/_2\\\\b/g, '₂');
+  clean = clean.replace(/_0\\\\b/g, '₀');
+  clean = clean.replace(/_x\\\\b/g, 'ₓ');
+  clean = clean.replace(/_y\\\\b/g, 'ᵧ');
+  clean = clean.replace(/[\\{{}}]/g, '');
+  clean = clean.replace(/\\\\/g, '');
+  el.textContent = clean;
+}}
+
 // Pre-build DOM & SVG elements once for fast frame updates
 const rendered = ANNOTATIONS.map((ann) => {{
   const px = (ann.x / 100) * W;
@@ -160,19 +231,11 @@ const rendered = ANNOTATIONS.map((ann) => {{
     el.style.left = px + 'px';
     el.style.top = py + 'px';
     el.style.color = ann.color || '#1d4ed8';
-    const scaledFont = Math.max(13, (ann.fontSize || 22) * (W / 1000));
+    const scaledFont = Math.max(13.5, (ann.fontSize || 20) * (W / 1000));
     el.style.fontSize = scaledFont + 'px';
     el.style.opacity = '0';
 
-    if (ann.type === 'equation' && window.katex) {{
-      try {{
-        window.katex.render(ann.content || '', el, {{ throwOnError: false, displayMode: false }});
-      }} catch (e) {{
-        el.textContent = ann.content || '';
-      }}
-    }} else {{
-      el.textContent = ann.content || '';
-    }}
+    renderCleanMathOrText(el, ann);
     htmlLayer.appendChild(el);
 
     const pen = document.createElement('div');
@@ -317,12 +380,12 @@ window.setTime = function(t) {{
       }} else {{
         item.el.style.opacity = '1';
         const rightClip = (1 - p) * 100;
-        item.el.style.clipPath = `inset(-15% ${{rightClip}}% -15% 0%)`;
+        item.el.style.clipPath = `inset(-35% ${{rightClip}}% -35% 0%)`;
         if (p < 0.99) {{
           const rect = item.el.getBoundingClientRect();
           item.pen.style.display = 'block';
           item.pen.style.left = (item.px + rect.width * p) + 'px';
-          item.pen.style.top = (item.py + rect.height * 0.58) + 'px';
+          item.pen.style.top = (item.py + rect.height * 0.5) + 'px';
         }} else {{
           item.pen.style.display = 'none';
         }}
@@ -413,6 +476,10 @@ async def render_video(
         try:
             page = await browser.new_page(viewport={"width": width, "height": height})
             await page.goto(html_path.resolve().as_uri(), wait_until="load")
+            try:
+                await page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
+            except Exception:
+                pass
 
             if ffmpeg_bin:
                 ffmpeg_cmd = [
@@ -496,6 +563,7 @@ async def render_video(
                     frame_bytes = await page.screenshot(type="jpeg", quality=90)
                     img = Image.open(io.BytesIO(frame_bytes))
                     vframe = av.VideoFrame.from_image(img)
+                    vframe.pts = frame_idx
                     for pkt in vstream.encode(vframe):
                         container.mux(pkt)
 

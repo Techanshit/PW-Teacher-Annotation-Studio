@@ -20,13 +20,27 @@ function clamp01(v: number): number {
 
 const EquationHtml: React.FC<{ latex: string }> = ({ latex }) => {
   const html = useMemo(() => {
+    let s = (latex || '').trim();
+    s = s.replace(/\bsqrt\s*\(([^)]+)\)/g, '\\sqrt{$1}');
+    s = s.replace(/\bsqrt\s*\{([^}]+)\}/g, '\\sqrt{$1}');
+    s = s.replace(/\bsqrt\s+([0-9a-zA-Z]+)/g, '\\sqrt{$1}');
+    s = s.replace(/`/g, '');
+    s = s.replace(/(\d+)\s*\*\s*(\d+)/g, '$1 \\times $2');
+
     try {
-      return katex.renderToString(latex || '', {
+      return katex.renderToString(s, {
         throwOnError: false,
         displayMode: false,
       });
     } catch {
-      return latex;
+      let clean = s;
+      clean = clean.replace(/\\sqrt\{([^}]+)\}/g, '√($1)');
+      clean = clean.replace(/\bsqrt\{([^}]+)\}/g, '√($1)');
+      clean = clean.replace(/\\times/g, '×');
+      clean = clean.replace(/\\text\{([^}]+)\}/g, '$1');
+      clean = clean.replace(/[{}]/g, '');
+      clean = clean.replace(/\\/g, '');
+      return clean;
     }
   }, [latex]);
 
@@ -263,10 +277,14 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
                 <span
                   style={{
                     display: 'inline-block',
-                    clipPath: `inset(-20% ${(1 - visibleP) * 100}% -20% 0%)`,
+                    clipPath: `inset(-35% ${(1 - visibleP) * 100}% -35% 0%)`,
                   }}
                 >
-                  {ann.type === 'equation' ? <EquationHtml latex={ann.content} /> : ann.content}
+                  {ann.type === 'equation' || /[=\\^_{}]|\b(sqrt|frac)\b/i.test(ann.content) ? (
+                    <EquationHtml latex={ann.content} />
+                  ) : (
+                    ann.content
+                  )}
                 </span>
 
                 {/* Teacher Pen Stylus Animation */}

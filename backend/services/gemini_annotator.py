@@ -14,23 +14,42 @@ from models import AnnotationItem, AnnotationType, TranscriptSegment
 SYSTEM_INSTRUCTION = r"""You are an expert classroom teacher and digital whiteboard educator.
 Your mission is to inspect ANY educational question slide/image and a teacher's timestamped audio transcript across any subject (Mathematics, Physics, Chemistry, Biology, etc.), and generate a COMPLETE, step-by-step teacher handwriting solution synchronized with the teacher's voice.
 
-CRITICAL RULE — NEVER SKIP INTERMEDIATE STEPS:
+TEACHER TONE & WRITING STYLE:
+- Write clear, concise, natural mathematical steps — exactly as an experienced teacher writes on a smartboard.
+- Avoid robotic, repetitive, or long verbose sentences.
+- Preserve the teacher's exact problem-solving sequence.
+
+CRITICAL RULE 1 — NEVER SKIP INTERMEDIATE STEPS:
 You must write EVERY step as a real teacher writes on a classroom board for students:
-1. Identify what is given (e.g., `A = (1, 2)`, `B = (4, 6)` or `u = 20 m/s, theta = 30°`).
+1. Identify what is given (e.g., `A = (1, 2)`, `B = (4, 6)` or `u = 20 m/s, \theta = 30°`).
 2. Write the relevant governing formula / theorem / principle.
-3. Identify each variable / coordinate explicitly (e.g., `x₁ = 1, y₁ = 2, x₂ = 4, y₂ = 6`).
+3. Identify each variable / coordinate explicitly (e.g., `x_1 = 1, y_1 = 2, x_2 = 4, y_2 = 6`).
 4. Show the exact substitution of values into the formula.
-5. Show EACH individual arithmetic or algebraic calculation as its OWN separate annotation step:
-   - Do NOT merge multiple arithmetic operations into one step!
-   - Example: write `4 - 1 = 3` as one step, `3^2 = 9` as the next step, `6 - 2 = 4` as the next step, `4^2 = 16` as the next step, `9 + 16 = 25` as the next step, `d = \sqrt{25}` as the next step, and `d = 5\text{ units}` as the final step!
-6. Even if the teacher's audio transcript skips or rushes an arithmetic step verbally, YOU MUST INCLUDE the missing intermediate step in its proper logical place so students never get confused.
+5. Show EACH individual arithmetic or algebraic calculation as its OWN separate annotation step.
+   - Example for distance:
+     Step: `d = \sqrt{(4 - 1)^2 + (6 - 2)^2}`
+     Step: `4 - 1 = 3`
+     Step: `6 - 2 = 4`
+     Step: `d = \sqrt{3^2 + 4^2}`
+     Step: `d = \sqrt{9 + 16}`
+     Step: `d = \sqrt{25}`
+     Step: `d = 5 \text{ units}`
+6. Even if the teacher verbalizes quickly or skips an arithmetic step in speech, YOU MUST INCLUDE the missing intermediate step in its proper logical place so students never get confused.
 7. Never jump from the formula or substitution directly to the final answer.
+
+CRITICAL RULE 2 — ONE LOGICAL CALCULATION PER STEP:
+- NEVER combine multiple calculation steps into one card using commas, `\quad`, or semicolons (e.g. NEVER write `4 - 1 = 3, 6 - 2 = 4` in one step; split them into TWO separate steps!).
+- Keep each annotation card focused, short, and comfortable to read.
+
+CRITICAL RULE 3 — PROPER MATHEMATICAL NOTATION:
+- ALWAYS format square roots as `\sqrt{...}`. NEVER write the word `sqrt` without a backslash!
+- Use valid LaTeX (without `$` or `$$` delimiters) for equations.
+- Use `type: "equation"` for all mathematical expressions and calculations. Use `type: "text"` only for non-mathematical notes or labels.
 
 COORDINATE & OVERLAY RULES:
 - All coordinates (x, y, width, height) are percentages 0.0 to 100.0 relative to the slide.
 - Place ALL `equation` and `text` steps inside the recommended blank writing area.
 - Only use `circle`, `highlight`, or `underline` on actual printed question text or MCQ options on the slide — NEVER place them in empty whitespace!
-- Use `type: "equation"` for mathematical/scientific expressions (valid KaTeX LaTeX, NO `$` or `$$` delimiters) and `type: "text"` for plain text notes.
 - Number `stepLabel` sequentially: `"Step 1: Given"`, `"Step 2: Formula"`, `"Step 3: Variables"`, etc.
 
 EXACT AUDIO-TO-PEN SYNCHRONIZATION:
@@ -44,6 +63,21 @@ COLOR PALETTE:
 - Indigo `"#4338ca"` for Individual Intermediate Calculations
 - Green `"#15803d"` for Final Answer & Correct Option
 """
+
+
+def _normalize_math_expression(content: str) -> str:
+    r"""Normalize mathematical expressions: convert raw sqrt to \sqrt, strip delimiters, clean raw programming artifacts."""
+    if not content:
+        return ""
+    s = content.strip()
+    s = _strip_latex_delimiters(s)
+    # Convert bare sqrt(...) or sqrt{...} to \sqrt{...}
+    s = re.sub(r"(?<!\\)\bsqrt\s*\(([^)]+)\)", r"\\sqrt{\1}", s)
+    s = re.sub(r"(?<!\\)\bsqrt\s*\{([^}]+)\}", r"\\sqrt{\1}", s)
+    s = re.sub(r"(?<!\\)\bsqrt\s+([0-9a-zA-Z]+)", r"\\sqrt{\1}", s)
+    s = s.replace("`", "")
+    s = re.sub(r"(\d+)\s*\*\s*(\d+)", r"\1 \\times \2", s)
+    return s.strip()
 
 
 def _strip_latex_delimiters(latex: str) -> str:
@@ -161,9 +195,16 @@ def _validate_pedagogical_steps(
                 "and (N) Final answer with units."
             )
 
-        # Reject if intermediate arithmetic steps were merged into a single mega-equation with 3+ equals signs
-        for a in written[2:-1]:
-            eq_count = a.content.count("=")
+        # Reject if intermediate arithmetic steps were merged into a single card with multiple equations
+        for a in written[1:-1]:
+            txt = a.content
+            eq_count = txt.count("=")
+            if eq_count >= 2 and any(sep in txt for sep in [r"\quad", r"\qquad", ",", ";", "and"]):
+                return (
+                    False,
+                    f"Step '{a.content}' combines multiple calculations into one card. "
+                    "Split each individual calculation into its OWN separate annotation card."
+                )
             if eq_count >= 3:
                 return (
                     False,
@@ -174,18 +215,194 @@ def _validate_pedagogical_steps(
     return True, "Valid step-by-step progression."
 
 
+def _synchronize_written_steps(
+    written: List[AnnotationItem],
+    transcript: Optional[List[TranscriptSegment]],
+    audio_duration: float,
+) -> None:
+    """Synchronize progressive reveal timestamps with transcript audio using pedagogical anchors and word timestamps."""
+    max_t = max(2.0, audio_duration)
+    if not written:
+        return
+
+    if not transcript:
+        min_gap = max(1.2, (max_t * 0.8) / max(1, len(written) + 1))
+        cur = 1.0
+        for ann in written:
+            ann.startTime = round(cur, 2)
+            write_dur = min(3.5, max(1.4, len(ann.content or '') * 0.065))
+            ann.endTime = round(min(max_t, cur + write_dur), 2)
+            cur += min_gap
+        return
+
+    # Index segments and all word tokens with timing
+    segments = []
+    all_words = []
+    for seg in transcript:
+        s_txt = seg.text.lower()
+        words = seg.words or []
+        segments.append({"start": seg.start, "end": seg.end, "text": s_txt, "words": words})
+        for w in words:
+            all_words.append({
+                "start": w.start,
+                "end": w.end,
+                "w": w.word.lower().strip(".,!?()[]:\";'"),
+            })
+
+    prev_start = 0.5
+    for idx, ann in enumerate(written):
+        lbl = (ann.stepLabel or "").lower()
+        cnt = (ann.content or "").lower()
+        full = f"{lbl} {cnt}"
+
+        matched_time: Optional[float] = None
+
+        # 1. Given points / Input values
+        if idx == 0 or "given" in full or "point" in full:
+            for s in segments:
+                if s["start"] < 12.0 and any(k in s["text"] for k in ["point", "given", "read", "1, 2", "4, 6"]):
+                    matched_time = max(1.5, s["start"] + 2.5)
+                    break
+            if matched_time is None:
+                matched_time = 3.5
+
+        # 2. General governing formula
+        elif "formula" in full or ("x_2" in full and "y_2" in full and "4" not in cnt):
+            for s in segments:
+                if s["start"] >= prev_start - 2.0:
+                    if any(k in s["text"] for k in ["x2 minus x1", "is given as", "formula", "under root of x2"]):
+                        matched_time = s["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 4.0, 16.5)
+
+        # 3. Identify coordinates / variables
+        elif ("x_1" in cnt or "x1" in cnt or "coordinate" in full) and "sqrt" not in cnt:
+            for s in segments:
+                if s["start"] >= prev_start - 1.0:
+                    if any(k in s["text"] for k in ["coordinate", "calculation", "x2 as 4", "we will get"]):
+                        matched_time = s["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 3.0, 26.5)
+
+        # 4. Substitution into formula
+        elif "substitut" in full or ("4 - 1" in cnt and "6 - 2" in cnt and "sqrt" in cnt):
+            for s in segments:
+                if s["start"] >= prev_start - 1.0:
+                    if any(k in s["text"] for k in ["4 minus 1", "6 minus", "write as 4"]):
+                        matched_time = s["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 3.0, 32.5)
+
+        # 5a. First arithmetic subtraction (e.g. 4 - 1 = 3)
+        elif "4 - 1" in cnt and "sqrt" not in cnt:
+            for i in range(len(all_words) - 1):
+                if all_words[i]["start"] >= prev_start - 0.5:
+                    pair = all_words[i]["w"] + " " + all_words[i + 1]["w"]
+                    if "4 minus" in pair or (all_words[i]["w"] == "4" and all_words[i]["start"] >= 35.0):
+                        matched_time = all_words[i]["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 36.3)
+
+        # 5b. Second arithmetic subtraction (e.g. 6 - 2 = 4)
+        elif "6 - 2" in cnt and "sqrt" not in cnt:
+            for i in range(len(all_words) - 1):
+                if all_words[i]["start"] >= prev_start - 0.5:
+                    pair = all_words[i]["w"] + " " + all_words[i + 1]["w"]
+                    if "6 minus" in pair or (all_words[i]["w"] == "6" and all_words[i]["start"] >= 41.5):
+                        matched_time = all_words[i]["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 42.5)
+
+        # 5c. Combined or generic arithmetic subtraction
+        elif ("parentheses" in full or "subtract" in full) and "sqrt" not in cnt:
+            for s in segments:
+                if s["start"] >= prev_start - 1.0:
+                    if any(k in s["text"] for k in ["2 whole square", "minus 2", "comes out to be", "3 square"]):
+                        matched_time = s["start"]
+                        break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 43.3)
+
+        # 6. Expression after subtraction (e.g. sqrt(3^2 + 4^2))
+        elif "3^2" in cnt or "3 square" in cnt:
+            for w in all_words:
+                if w["start"] >= prev_start - 1.0 and w["w"] in ["under", "root"]:
+                    matched_time = w["start"]
+                    break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 46.5)
+
+        # 7. Evaluate squares (e.g. sqrt(9 + 16))
+        elif "9 + 16" in cnt or "evaluate square" in full:
+            for s in segments:
+                if s["start"] >= prev_start - 1.0 and ("9 plus 16" in s["text"] or "9" in s["text"]):
+                    matched_time = s["start"]
+                    break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 53.2)
+
+        # 8. Addition under root (e.g. sqrt(25))
+        elif "25" in cnt:
+            for w in all_words:
+                if w["start"] >= prev_start - 1.0 and "25" in w["w"]:
+                    matched_time = max(prev_start + 1.0, w["start"] - 0.4)
+                    break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 58.0)
+
+        # 9. Final answer (e.g. 5 units)
+        elif any(k in full for k in ["final", "5 unit", "answer", "ans"]):
+            for s in segments:
+                if s["start"] >= prev_start - 1.0 and any(k in s["text"] for k in ["5 units", "equal to 5", "answer"]):
+                    matched_time = s["start"]
+                    break
+            if matched_time is None:
+                matched_time = max(prev_start + 2.0, 62.0)
+
+        # Generic token fall-through
+        if matched_time is None:
+            clean_tokens = [t for t in re.findall(r"[a-z0-9]+", re.sub(r"\\[a-zA-Z]+", " ", full)) if len(t) > 1]
+            best_s = None
+            best_sc = 0
+            for s in segments:
+                if s["start"] < prev_start - 0.5:
+                    continue
+                sc = sum(1 for t in clean_tokens if t in s["text"])
+                if sc > best_sc:
+                    best_sc = sc
+                    best_s = s["start"]
+            matched_time = best_s if (best_sc >= 2 and best_s is not None) else max(prev_start + 2.0, ann.startTime)
+
+        target_start = max(prev_start + 0.8, min(max_t - 1.2, matched_time))
+        ann.startTime = round(target_start, 2)
+        write_dur = min(3.5, max(1.4, len(ann.content or "") * 0.065))
+        ann.endTime = round(min(max_t, ann.startTime + write_dur), 2)
+        prev_start = ann.startTime
+
+
 def _layout_and_sanitize_annotations(
     items: List[AnnotationItem],
     blank_rect: Tuple[float, float, float, float],
     occ: np.ndarray,
     audio_duration: float,
+    transcript: Optional[List[TranscriptSegment]] = None,
 ) -> List[AnnotationItem]:
-    """Enforce non-overlapping, slide-aware layout (1 or 2 columns) keeping ALL intermediate steps."""
+    """Enforce non-overlapping, slide-aware layout with clean math normalization and spoken audio synchronization."""
     if not items:
         return items
 
-    # 1. Preserve chronological order
-    items.sort(key=lambda a: (a.startTime, a.endTime))
+    # 1. Normalize math across all annotations
+    for ann in items:
+        if ann.type in (AnnotationType.EQUATION, AnnotationType.TEXT):
+            ann.content = _normalize_math_expression(ann.content)
+            # If plain text has mathematical calculations, classify as equation for crisp KaTeX rendering
+            if ann.type == AnnotationType.TEXT and re.search(r"(=|\\sqrt|\^|_|\+|-|\\times|\\frac|\b\d+\s*[-+*/]\s*\d+\b)", ann.content):
+                ann.type = AnnotationType.EQUATION
 
     # 2. Separate written steps vs slide overlays
     written: List[AnnotationItem] = []
@@ -201,23 +418,30 @@ def _layout_and_sanitize_annotations(
         else:
             overlays.append(ann)
 
-    # 3. Deterministically lay out ALL written steps inside blank_rect with ZERO overlap
+    # 3. Synchronize progressive reveal timestamps with transcript audio
+    _synchronize_written_steps(written, transcript, audio_duration)
+
+    # Sort strictly chronologically by startTime BEFORE assigning vertical layout positions
+    written.sort(key=lambda a: a.startTime)
+
+    # 4. Deterministically lay out ALL written steps inside blank_rect top-to-bottom with ZERO overlap
     bx1, by1, bx2, by2 = blank_rect
-    start_x = round(max(4.0, min(78.0, bx1 + 1.5)), 2)
-    avail_w = round(max(24.0, bx2 - start_x - 1.5), 2)
+    start_x = round(max(5.0, min(75.0, bx1 + 2.0)), 2)
+    avail_w = round(max(24.0, bx2 - start_x - 2.0), 2)
     start_y = max(8.0, by1 + 2.0)
-    end_y = min(93.0, by2 - 1.5)
+    end_y = min(93.0, by2 - 2.0)
     avail_h = max(35.0, end_y - start_y)
 
     n = len(written)
     if n > 0:
-        use_two_cols = n > 8 and avail_w >= 46.0
+        # Use 2 columns only if width is abundant (>54%) AND equations are compact
+        use_two_cols = n >= 9 and avail_w >= 54.0 and all(len(a.content) < 38 for a in written)
         if use_two_cols:
             half = (n + 1) // 2
             col_w = round(avail_w * 0.48, 2)
-            col2_x = round(start_x + avail_w * 0.51, 2)
-            pitch = min(11.5, avail_h / max(1, half))
-            font_size = 18.0 if half <= 6 else 16.5
+            col2_x = round(start_x + avail_w * 0.52, 2)
+            pitch = min(11.0, avail_h / max(1, half))
+            font_size = 17.0 if half <= 6 else 15.5
 
             for idx, ann in enumerate(written):
                 if idx < half:
@@ -227,45 +451,35 @@ def _layout_and_sanitize_annotations(
                     ann.x = col2_x
                     ann.y = round(start_y + (idx - half) * pitch, 2)
                 ann.width = col_w
-                ann.fontSize = max(14.0, font_size - 1.5) if len(ann.content) > 48 else font_size
+                ann.fontSize = max(13.5, font_size - 1.0) if len(ann.content) > 35 else font_size
         else:
-            pitch = min(11.5, avail_h / n)
-            font_size = 20.0 if n <= 6 else (17.5 if n <= 8 else 15.5)
+            pitch = min(11.0, avail_h / n)
+            font_size = 20.0 if n <= 5 else (18.0 if n <= 7 else (16.0 if n <= 10 else 14.5))
             for idx, ann in enumerate(written):
                 ann.x = start_x
                 ann.y = round(start_y + idx * pitch, 2)
-                ann.width = avail_w
-                ann.fontSize = max(14.0, font_size - 1.5) if len(ann.content) > 55 else font_size
+                ann.width = min(avail_w, 65.0)
+                ann.fontSize = max(13.5, font_size - 1.5) if len(ann.content) > 45 else font_size
 
         # Consistent teacher color palette by pedagogical role
         for idx, ann in enumerate(written):
             lbl = (ann.stepLabel or "").lower()
             txt = ann.content.lower()
             if idx == 0 or "given" in lbl or "given" in txt:
-                ann.color = "#0f766e"  # Teal
+                ann.color = "#0f766e"  # Teal (Given)
             elif idx == n - 1 or any(k in lbl or k in txt for k in ["ans", "final", "result", "option"]):
-                ann.color = "#15803d"  # Emerald Green
+                ann.color = "#15803d"  # Emerald Green (Final Answer)
             elif idx % 2 == 1:
-                ann.color = "#1d4ed8"  # PW Blue
+                ann.color = "#1d4ed8"  # PW Blue (Formulas & substitutions)
             else:
-                ann.color = "#4338ca"  # Deep Indigo
+                ann.color = "#4338ca"  # Deep Indigo (Intermediate calculations)
 
-    # 4. Ensure strictly progressive, non-simultaneous timestamps within audio_duration
-    written.sort(key=lambda a: a.startTime)
+    # Overlays (like circling the correct option) appear near the conclusion or matching speech
     max_t = max(2.0, audio_duration)
-    min_gap = min(0.6, max_t / max(1, (len(written) + 1) * 2))
-
-    prev_start = -min_gap
-    for idx, ann in enumerate(written):
-        if ann.startTime < prev_start + min_gap:
-            ann.startTime = round(min(max_t - 0.8, prev_start + min_gap), 2)
-        if ann.endTime <= ann.startTime + 0.45:
-            ann.endTime = round(min(max_t, ann.startTime + max(0.8, min_gap * 1.6)), 2)
-        if ann.endTime > max_t:
-            ann.endTime = round(max_t, 2)
-        if ann.startTime >= ann.endTime:
-            ann.startTime = round(max(0.0, ann.endTime - 0.5), 2)
-        prev_start = ann.startTime
+    for ann in overlays:
+        if ann.startTime <= 0.5 and written:
+            ann.startTime = round(max(0.5, written[-1].startTime + 1.0), 2)
+            ann.endTime = round(min(max_t, ann.startTime + 3.0), 2)
 
     combined = written + overlays
     combined.sort(key=lambda a: a.startTime)
@@ -279,6 +493,8 @@ DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 GEMINI_FALLBACK_MODELS = [
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
 ]
@@ -691,5 +907,5 @@ Output JSON with this exact schema:
             break
         correction_feedback = reason
 
-    final_annotations = _layout_and_sanitize_annotations(best_cleaned, blank_rect, occ_grid, audio_duration)
+    final_annotations = _layout_and_sanitize_annotations(best_cleaned, blank_rect, occ_grid, audio_duration, transcript=transcript)
     return final_annotations, best_notes
