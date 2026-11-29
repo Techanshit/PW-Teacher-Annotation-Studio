@@ -168,7 +168,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                Ultra-fast Llama 3.3 • Auto layout analysis
+                Ultra-fast GPT-OSS 120B • Auto layout analysis
               </p>
             </button>
           </div>

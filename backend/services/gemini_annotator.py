@@ -328,6 +328,29 @@ def _is_retryable_model_error(e: Exception) -> bool:
     )
 
 
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+FALLBACK_GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+
+
+def _get_groq_models_to_try() -> List[str]:
+    """Return ordered list of valid Groq chat models, skipping retired models."""
+    configured = os.getenv("GROQ_MODEL", "").strip()
+    retired_models = {
+        "llama-3.3-70b-versatile",
+        "llama-3.1-70b-versatile",
+        "llama3-70b-8192",
+        "llama-3.3-70b-specdec",
+        "llama3-8b-8192",
+    }
+    models: List[str] = []
+    if configured and configured not in retired_models:
+        models.append(configured)
+    for m in FALLBACK_GROQ_MODELS:
+        if m not in models:
+            models.append(m)
+    return models
+
+
 def validate_api_key(provider: str, api_key: str) -> Tuple[bool, str]:
     """Test and validate an API key with a live health request."""
     key = api_key.strip()
@@ -336,23 +359,30 @@ def validate_api_key(provider: str, api_key: str) -> Tuple[bool, str]:
 
     provider = provider.lower().strip()
     if provider == "groq" or key.startswith("gsk_"):
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 5,
-                },
-                timeout=12,
-            )
-            if resp.ok:
-                return True, "Groq API key verified successfully!"
-            err_data = resp.json().get("error", {})
-            return False, f"Groq error: {err_data.get('message', resp.text[:150])}"
-        except Exception as e:
-            return False, f"Could not reach Groq API: {e}"
+        models_to_try = _get_groq_models_to_try()
+        last_error_msg = "Unknown Groq error"
+        for model_name in models_to_try:
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_completion_tokens": 50,
+                    },
+                    timeout=12,
+                )
+                if resp.ok:
+                    return True, f"Groq API key verified successfully ({model_name})!"
+                err_data = resp.json().get("error", {})
+                last_error_msg = f"Groq error: {err_data.get('message', resp.text[:150])}"
+                if resp.status_code == 404 or "model" in last_error_msg.lower():
+                    continue
+                return False, last_error_msg
+            except Exception as e:
+                return False, f"Could not reach Groq API: {e}"
+        return False, last_error_msg
 
     # Default to Gemini: try configured model and healthy Flash fallbacks on 503/404
     client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=15000))
@@ -378,39 +408,57 @@ def validate_api_key(provider: str, api_key: str) -> Tuple[bool, str]:
 
 
 def _call_groq(user_prompt: str, api_key: str) -> str:
-    model_name = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-    payload = {
-        "model": model_name,
-        "temperature": 0.2,
-        "max_tokens": 4096,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    resp = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers=headers,
-        json=payload,
-        timeout=90,
-    )
-    if resp.status_code == 400 and "json_validate_failed" in resp.text:
-        payload.pop("response_format", None)
-        resp = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=90,
-        )
-    if not resp.ok:
-        raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:300]}")
-    data = resp.json()
-    return (data["choices"][0]["message"]["content"] or "").strip()
+    last_err: Exception | None = None
+    for model_name in _get_groq_models_to_try():
+        payload = {
+            "model": model_name,
+            "temperature": 0.2,
+            "max_completion_tokens": 8192,
+            "reasoning_effort": "medium",
+            "include_reasoning": False,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=90,
+            )
+            if resp.status_code == 400 and "json_validate_failed" in resp.text:
+                payload.pop("response_format", None)
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=90,
+                )
+            if not resp.ok:
+                err_text = resp.text[:300]
+                if resp.status_code in (404, 503) or "model_not_found" in err_text or "does not exist" in err_text:
+                    last_err = RuntimeError(f"Groq API error ({resp.status_code}) on {model_name}: {err_text}")
+                    continue
+                raise RuntimeError(f"Groq API error ({resp.status_code}): {err_text}")
+
+            data = resp.json()
+            message = data["choices"][0]["message"]
+            content = (message.get("content") or "").strip()
+            return content
+        except Exception as e:
+            last_err = e
+            if any(term in str(e).lower() for term in ["model", "not found", "does not exist", "503", "unavailable"]):
+                continue
+            raise e
+
+    raise last_err or RuntimeError("All Groq models failed")
 
 
 def _call_gemini(
