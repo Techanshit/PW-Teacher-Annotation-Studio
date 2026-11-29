@@ -52,7 +52,7 @@ export const PreviewSection: React.FC<PreviewSectionProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [sidebarTab, setSidebarTab] = useState<'annotations' | 'transcript'>('annotations');
-  const [selectedId, setSelectedId] = useState<string | null>(annotations[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useEffect(() => {
     let rafId = 0;

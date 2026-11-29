@@ -9,7 +9,7 @@ import {
   AlertTriangle,
   Sparkles,
 } from 'lucide-react';
-import { apiUrl } from './api';
+import { apiUrl, parseJsonResponse } from './api';
 import { AnnotationItem, ProcessResponse } from './types';
 import { UploadSection } from './components/UploadSection';
 import { PreviewSection } from './components/PreviewSection';
@@ -31,7 +31,7 @@ export function App() {
 
   const fetchSettings = () => {
     fetch(apiUrl('/api/settings'))
-      .then((r) => r.json())
+      .then((r) => parseJsonResponse(r))
       .then((d) => {
         setGeminiConfigured(Boolean(d.gemini_configured));
         setGroqConfigured(Boolean(d.groq_configured));
@@ -58,8 +58,7 @@ export function App() {
     setLoadingDemo(true);
     try {
       const res = await fetch(apiUrl('/api/demo'));
-      if (!res.ok) throw new Error('Demo unavailable');
-      const data: ProcessResponse = await res.json();
+      const data = await parseJsonResponse<ProcessResponse>(res);
       handleProcessed(data);
     } catch {
       // ignore

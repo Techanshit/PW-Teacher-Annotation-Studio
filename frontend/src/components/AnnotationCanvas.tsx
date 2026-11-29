@@ -86,7 +86,7 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       className="relative w-full overflow-hidden rounded-2xl border border-slate-300/80 bg-white shadow-md select-none transition-shadow"
-      style={{ aspectRatio: `${imageWidth} / ${imageHeight}` }}
+      style={{ aspectRatio: `${imageWidth} / ${imageHeight}`, containerType: 'inline-size' }}
     >
       {/* Background Question Slide */}
       <img
@@ -245,12 +245,15 @@ export const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
                 style={{
                   left: `${ann.x}%`,
                   top: `${ann.y}%`,
+                  maxWidth: `${Math.max(15, 97 - ann.x)}%`,
                   color: ann.color || '#1d4ed8',
-                  fontSize: `clamp(12px, ${(ann.fontSize || 22) * 0.095}vw, ${ann.fontSize || 22}px)`,
+                  fontSize: `clamp(11px, ${(ann.fontSize || 20) * 0.1}cqw, ${(ann.fontSize || 20) * 1.15}px)`,
                   opacity: p > 0 ? 1 : 0.45,
                 }}
-                className={`absolute cursor-move leading-snug whitespace-nowrap px-1.5 py-0.5 rounded-lg transition-shadow ${
-                  ann.type === 'text' ? 'handwriting-font font-bold' : 'font-semibold tracking-wide'
+                className={`absolute cursor-move leading-snug px-1.5 py-0.5 rounded-lg transition-shadow ${
+                  ann.type === 'text'
+                    ? 'handwriting-font font-bold whitespace-normal break-words'
+                    : 'font-semibold tracking-wide whitespace-nowrap'
                 } ${
                   isSelected
                     ? 'ring-2 ring-indigo-500 bg-indigo-50/70 shadow-sm'

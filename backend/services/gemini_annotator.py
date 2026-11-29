@@ -11,43 +11,38 @@ from PIL import Image
 
 from models import AnnotationItem, AnnotationType, TranscriptSegment
 
-SYSTEM_INSTRUCTION = """You are an expert educational AI tutor and digital whiteboard designer.
-Your mission is to inspect ANY educational question slide/image and a teacher's timestamped audio transcript across any subject (Mathematics, Physics, Chemistry, Biology, etc.), and generate clean, highly accurate, digital-pen annotations perfectly synchronized with the teacher's voice.
+SYSTEM_INSTRUCTION = """You are an expert classroom teacher and digital whiteboard educator.
+Your mission is to inspect ANY educational question slide/image and a teacher's timestamped audio transcript across any subject (Mathematics, Physics, Chemistry, Biology, etc.), and generate a COMPLETE, step-by-step teacher handwriting solution synchronized with the teacher's voice.
 
-COORDINATE SYSTEM:
-- All coordinates (x, y, width, height, x2, y2) are percentages from 0.0 to 100.0 relative to the question image.
-- (0, 0) is top-left; (100, 100) is bottom-right.
+CRITICAL RULE — NEVER SKIP INTERMEDIATE STEPS:
+You must write EVERY step as a real teacher writes on a classroom board for students:
+1. Identify what is given (e.g., `A = (1, 2)`, `B = (4, 6)` or `u = 20 m/s, theta = 30°`).
+2. Write the relevant governing formula / theorem / principle.
+3. Identify each variable / coordinate explicitly (e.g., `x₁ = 1, y₁ = 2, x₂ = 4, y₂ = 6`).
+4. Show the exact substitution of values into the formula.
+5. Show EACH individual arithmetic or algebraic calculation as its OWN separate annotation step:
+   - Do NOT merge multiple arithmetic operations into one step!
+   - Example: write `4 - 1 = 3` as one step, `3^2 = 9` as the next step, `6 - 2 = 4` as the next step, `4^2 = 16` as the next step, `9 + 16 = 25` as the next step, `d = \sqrt{25}` as the next step, and `d = 5\text{ units}` as the final step!
+6. Even if the teacher's audio transcript skips or rushes an arithmetic step verbally, YOU MUST INCLUDE the missing intermediate step in its proper logical place so students never get confused.
+7. Never jump from the formula or substitution directly to the final answer.
 
-WHAT TO WRITE (CONCISE, IMPORTANT EDUCATIONAL POINTS ONLY):
-1. Write ONLY the essential pedagogical points that a teacher writes on a blackboard:
-   - Given parameters / key terms (e.g., "Given: u = 20 m/s, theta = 30 deg")
-   - Core governing formula / definition / principle
-   - Key mathematical calculation, chemical equation, or logical deduction steps
-   - Final result / conclusion
-2. If the printed question has multiple choice options (A, B, C, D) and the teacher identifies the correct option:
-   - Add a `circle` or `highlight` directly around that option's coordinates on the printed slide!
-3. Do NOT write unnecessary conversational filler ("okay students", "look here"). Keep the board organized, crisp, and readable.
+COORDINATE & OVERLAY RULES:
+- All coordinates (x, y, width, height) are percentages 0.0 to 100.0 relative to the slide.
+- Place ALL `equation` and `text` steps inside the recommended blank writing area.
+- Only use `circle`, `highlight`, or `underline` on actual printed question text or MCQ options on the slide — NEVER place them in empty whitespace!
+- Use `type: "equation"` for mathematical/scientific expressions (valid KaTeX LaTeX, NO `$` or `$$` delimiters) and `type: "text"` for plain text notes.
+- Number `stepLabel` sequentially: `"Step 1: Given"`, `"Step 2: Formula"`, `"Step 3: Variables"`, etc.
 
-EXACT AUDIO-TO-PEN SYNCHRONIZATION (CRITICAL):
-- Read the word timestamps `word(start-end)` in the transcript.
-- For each annotation:
-  * `startTime`: The exact second the teacher starts explaining that particular point or formula.
-  * `endTime`: The exact second the teacher completes explaining that step!
-- The digital pen stylus animates smoothly across that duration as the teacher speaks.
+EXACT AUDIO-TO-PEN SYNCHRONIZATION:
+- Align `startTime` and `endTime` with the teacher's spoken words from the transcript.
+- Every step MUST have its own distinct, strictly increasing `startTime` (`step[i].startTime < step[i+1].startTime`) so steps reveal progressively one at a time, never all at once!
+- All steps must complete within `audio_duration` so the complete solution is visible at the end of the video.
 
-LAYOUT & SPACING RULES:
-- Carefully analyze where the printed question, text, or diagram is located on the image.
-- Place all new written equations and notes strictly in the blank workspace (usually the right 45-50% or bottom half) so they NEVER overlap printed text.
-- Stack formulas vertically with 7-9% vertical spacing so lines never collide.
-- Use `type: "equation"` for mathematical/scientific formulas (valid KaTeX LaTeX syntax, without $ or $$ delimiters).
-- Use `type: "text"` for plain text notes and headings.
-- Use `type: "circle"` to circle correct options on the slide.
-- Use `type: "highlight"` or `type: "underline"` to mark important printed keywords.
-- Colors:
-  * Blue "#1d4ed8" for formulas and primary steps
-  * Teal "#0f766e" for given data and definitions
-  * Purple "#7c3aed" for secondary calculations/intermediate steps
-  * Green "#16a34a" or "#15803d" for final answer and correct option
+COLOR PALETTE:
+- Teal `"#0f766e"` for Given / Variable identification
+- Blue `"#1d4ed8"` for Formulas & Substitution
+- Indigo `"#4338ca"` for Individual Intermediate Calculations
+- Green `"#15803d"` for Final Answer & Correct Option
 """
 
 
@@ -69,15 +64,20 @@ def _sanitize_svg_content(svg_inner: str) -> str:
     return "".join(allowed) if allowed else svg_inner
 
 
-def _analyze_image_whitespace(image_path: str) -> str:
-    """Find the largest contiguous blank rectangle in 0-100% coordinates for LLM layout guidance."""
+def _analyze_slide_regions(
+    image_path: str,
+) -> Tuple[Tuple[float, float, float, float], np.ndarray, str]:
+    """Analyze printed ink occupancy and return (blank_rect_pct, occ_grid, prompt_hint)."""
+    rows, cols = 20, 20
+    default_rect = (50.0, 12.0, 95.0, 90.0)
+    default_occ = np.zeros((rows, cols), dtype=bool)
     try:
         with Image.open(image_path).convert("L") as gray:
             arr = np.asarray(gray)
         h, w = arr.shape
-        dark = arr < 125
+        # Ignore faint watermarks (e.g. >145 gray) and focus on real printed text/diagrams
+        dark = arr < 140
 
-        rows, cols = 20, 20
         occ = np.zeros((rows, cols), dtype=bool)
         for r in range(rows):
             for c in range(cols):
@@ -86,7 +86,7 @@ def _analyze_image_whitespace(image_path: str) -> str:
 
         heights = [0] * cols
         best_area = 0
-        best_rect = (52, 15, 96, 88)
+        best_rect = default_rect
 
         for r in range(rows):
             for c in range(cols):
@@ -99,33 +99,197 @@ def _analyze_image_whitespace(image_path: str) -> str:
                     left_c = stack[-1] + 1 if stack else 0
                     width_cells = c - left_c
                     area = height_cells * width_cells
-                    if area > best_area and width_cells >= 5 and height_cells >= 4:
+                    # Require at least 30% width (6 cells) and 30% height (6 cells) for a clean writing column/zone
+                    if area > best_area and width_cells >= 6 and height_cells >= 6:
                         best_area = area
                         best_rect = (
-                            left_c * 5 + 2,
-                            (r - height_cells + 1) * 5 + 2,
-                            c * 5 - 2,
-                            (r + 1) * 5 - 2,
+                            float(left_c * 5 + 2),
+                            float((r - height_cells + 1) * 5 + 2),
+                            float(c * 5 - 2),
+                            float((r + 1) * 5 - 2),
                         )
                 stack.append(c)
 
         x1, y1, x2, y2 = best_rect
-        return (
-            f"RECOMMENDED BLANK WRITING AREA: x={x1}% to {x2}%, y={y1}% to {y2}%. "
-            f"Place all new equations and text strictly within this blank region."
+        hint = (
+            f"RECOMMENDED BLANK WRITING AREA: x={x1:.0f}% to {x2:.0f}%, y={y1:.0f}% to {y2:.0f}%. "
+            f"Place all new equations and text strictly within this blank region, stacked top-to-bottom."
         )
+        return best_rect, occ, hint
     except Exception:
-        return "Place equations and notes on the right side of the slide (x=52% to 96%) without overlapping printed text."
+        hint = "Place equations and notes cleanly on the right side (x=50% to 95%, y=12% to 90%) stacked top-to-bottom."
+        return default_rect, default_occ, hint
 
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+def _has_printed_ink(occ: np.ndarray, x: float, y: float, w: float, h: float) -> bool:
+    """Return True if the normalized bounding box overlaps any printed ink cell in occ."""
+    if not occ.any():
+        return True  # If we couldn't detect ink at all, don't filter
+    rows, cols = occ.shape
+    c1 = max(0, min(cols - 1, int(x / 5.0)))
+    c2 = max(c1, min(cols - 1, int((x + w) / 5.0)))
+    r1 = max(0, min(rows - 1, int(y / 5.0)))
+    r2 = max(r1, min(rows - 1, int((y + h) / 5.0)))
+    return bool(occ[r1 : r2 + 1, c1 : c2 + 1].any())
 
 
-def _get_gemini_model() -> str:
+def _validate_pedagogical_steps(
+    items: List[AnnotationItem],
+    transcript_text: str,
+) -> Tuple[bool, str]:
+    """Validate that multi-stage problems include complete intermediate steps without skipping or merging."""
+    written = [a for a in items if a.type in (AnnotationType.EQUATION, AnnotationType.TEXT) and a.content.strip()]
+    if not written:
+        return False, "No written annotation steps were generated."
+
+    all_written_str = " ".join(a.content for a in written)
+    combined_text = (transcript_text + " " + all_written_str).lower()
+    is_math = bool(re.search(r"(=|\\sqrt|\\frac|\^|distance|formula|calculate|solve|equation|velocity|height|area|volume)", combined_text))
+
+    if is_math:
+        # Multi-term formula (e.g. two squared terms, fractions, or multiple variables) requires 9+ atomic steps
+        has_multi_ops = bool(re.search(r"(\\sqrt.*?\+|\\frac|\^2.*?\^2|x_2|y_2)", all_written_str))
+        min_steps = 9 if has_multi_ops else 7
+
+        if len(written) < min_steps:
+            return (
+                False,
+                f"Only {len(written)} written steps generated, but at least {min_steps} atomic steps are required. "
+                "Do NOT merge variable identification with Given, and do NOT merge two arithmetic steps into one line. "
+                "Write separate steps for: (1) Given values, (2) Formula, (3) Variable identification, "
+                "(4) Substitution, (5..N-1) EACH individual subtraction/multiplication/power/addition/root on its OWN line, "
+                "and (N) Final answer with units."
+            )
+
+        # Reject if intermediate arithmetic steps were merged into a single mega-equation with 3+ equals signs
+        for a in written[2:-1]:
+            eq_count = a.content.count("=")
+            if eq_count >= 3:
+                return (
+                    False,
+                    f"Step '{a.content}' merges {eq_count} calculations into one line. "
+                    "Split EVERY individual calculation into its own separate annotation step."
+                )
+
+    return True, "Valid step-by-step progression."
+
+
+def _layout_and_sanitize_annotations(
+    items: List[AnnotationItem],
+    blank_rect: Tuple[float, float, float, float],
+    occ: np.ndarray,
+    audio_duration: float,
+) -> List[AnnotationItem]:
+    """Enforce non-overlapping, slide-aware layout (1 or 2 columns) keeping ALL intermediate steps."""
+    if not items:
+        return items
+
+    # 1. Preserve chronological order
+    items.sort(key=lambda a: (a.startTime, a.endTime))
+
+    # 2. Separate written steps vs slide overlays
+    written: List[AnnotationItem] = []
+    overlays: List[AnnotationItem] = []
+
+    for ann in items:
+        if ann.type in (AnnotationType.EQUATION, AnnotationType.TEXT):
+            if ann.content.strip():
+                written.append(ann)
+        elif ann.type in (AnnotationType.CIRCLE, AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE):
+            if _has_printed_ink(occ, ann.x, ann.y, ann.width or 15.0, ann.height or 5.0):
+                overlays.append(ann)
+        else:
+            overlays.append(ann)
+
+    # 3. Deterministically lay out ALL written steps inside blank_rect with ZERO overlap
+    bx1, by1, bx2, by2 = blank_rect
+    start_x = round(max(4.0, min(78.0, bx1 + 1.5)), 2)
+    avail_w = round(max(24.0, bx2 - start_x - 1.5), 2)
+    start_y = max(8.0, by1 + 2.0)
+    end_y = min(93.0, by2 - 1.5)
+    avail_h = max(35.0, end_y - start_y)
+
+    n = len(written)
+    if n > 0:
+        use_two_cols = n > 8 and avail_w >= 46.0
+        if use_two_cols:
+            half = (n + 1) // 2
+            col_w = round(avail_w * 0.48, 2)
+            col2_x = round(start_x + avail_w * 0.51, 2)
+            pitch = min(11.5, avail_h / max(1, half))
+            font_size = 18.0 if half <= 6 else 16.5
+
+            for idx, ann in enumerate(written):
+                if idx < half:
+                    ann.x = start_x
+                    ann.y = round(start_y + idx * pitch, 2)
+                else:
+                    ann.x = col2_x
+                    ann.y = round(start_y + (idx - half) * pitch, 2)
+                ann.width = col_w
+                ann.fontSize = max(14.0, font_size - 1.5) if len(ann.content) > 48 else font_size
+        else:
+            pitch = min(11.5, avail_h / n)
+            font_size = 20.0 if n <= 6 else (17.5 if n <= 8 else 15.5)
+            for idx, ann in enumerate(written):
+                ann.x = start_x
+                ann.y = round(start_y + idx * pitch, 2)
+                ann.width = avail_w
+                ann.fontSize = max(14.0, font_size - 1.5) if len(ann.content) > 55 else font_size
+
+        # Consistent teacher color palette by pedagogical role
+        for idx, ann in enumerate(written):
+            lbl = (ann.stepLabel or "").lower()
+            txt = ann.content.lower()
+            if idx == 0 or "given" in lbl or "given" in txt:
+                ann.color = "#0f766e"  # Teal
+            elif idx == n - 1 or any(k in lbl or k in txt for k in ["ans", "final", "result", "option"]):
+                ann.color = "#15803d"  # Emerald Green
+            elif idx % 2 == 1:
+                ann.color = "#1d4ed8"  # PW Blue
+            else:
+                ann.color = "#4338ca"  # Deep Indigo
+
+    # 4. Ensure strictly progressive, non-simultaneous timestamps within audio_duration
+    written.sort(key=lambda a: a.startTime)
+    max_t = max(2.0, audio_duration)
+    min_gap = min(0.6, max_t / max(1, (len(written) + 1) * 2))
+
+    prev_start = -min_gap
+    for idx, ann in enumerate(written):
+        if ann.startTime < prev_start + min_gap:
+            ann.startTime = round(min(max_t - 0.8, prev_start + min_gap), 2)
+        if ann.endTime <= ann.startTime + 0.45:
+            ann.endTime = round(min(max_t, ann.startTime + max(0.8, min_gap * 1.6)), 2)
+        if ann.endTime > max_t:
+            ann.endTime = round(max_t, 2)
+        if ann.startTime >= ann.endTime:
+            ann.startTime = round(max(0.0, ann.endTime - 0.5), 2)
+        prev_start = ann.startTime
+
+    combined = written + overlays
+    combined.sort(key=lambda a: a.startTime)
+    for idx, ann in enumerate(combined):
+        ann.id = f"ann_{idx + 1}"
+
+    return combined
+
+
+DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+]
+
+
+def _get_gemini_models_to_try() -> List[str]:
     m = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     if not m or m == "gemini-2.5-flash":
-        return DEFAULT_GEMINI_MODEL
-    return m
+        m = DEFAULT_GEMINI_MODEL
+    ordered = [m] + [fm for fm in GEMINI_FALLBACK_MODELS if fm != m]
+    return ordered
 
 
 def _format_gemini_error(e: Exception, model_name: str) -> str:
@@ -133,6 +297,8 @@ def _format_gemini_error(e: Exception, model_name: str) -> str:
     lower = msg.lower()
     if "api_key_invalid" in lower or "api key not valid" in lower or "401" in lower or "403" in lower or "permission_denied" in lower:
         return "Invalid Gemini API key. Please verify your key in Google AI Studio and update it in AI Settings."
+    if "503" in lower or "unavailable" in lower or "high demand" in lower:
+        return f"Gemini model '{model_name}' is temporarily overloaded (503 UNAVAILABLE). Please try again or switch to Groq."
     if "404" in lower or "not_found" in lower or "not found" in lower or "no longer available" in lower:
         return f"Gemini model '{model_name}' is unavailable or not found. Verify GEMINI_MODEL in backend/.env."
     if "429" in lower or "resource_exhausted" in lower or "quota" in lower or "rate limit" in lower:
@@ -142,8 +308,26 @@ def _format_gemini_error(e: Exception, model_name: str) -> str:
     return f"Gemini API error ({model_name}): {msg[:250]}"
 
 
+def _is_retryable_model_error(e: Exception) -> bool:
+    lower = str(e).lower()
+    return any(
+        tok in lower
+        for tok in [
+            "503",
+            "unavailable",
+            "high demand",
+            "404",
+            "not_found",
+            "not found",
+            "no longer available",
+            "timed out",
+            "timeout",
+        ]
+    )
+
+
 def validate_api_key(provider: str, api_key: str) -> Tuple[bool, str]:
-    """Test and validate an API key with a small health request."""
+    """Test and validate an API key with a live health request."""
     key = api_key.strip()
     if not key:
         return False, "API key cannot be empty."
@@ -168,19 +352,27 @@ def validate_api_key(provider: str, api_key: str) -> Tuple[bool, str]:
         except Exception as e:
             return False, f"Could not reach Groq API: {e}"
 
-    # Default to Gemini
-    model_name = _get_gemini_model()
-    try:
-        client = genai.Client(api_key=key)
-        resp = client.models.generate_content(
-            model=model_name,
-            contents="ping",
-        )
-        if resp and resp.text:
-            return True, f"Google Gemini API key verified successfully ({model_name})!"
-        return True, f"Google Gemini API key verified ({model_name})!"
-    except Exception as e:
-        return False, _format_gemini_error(e, model_name)
+    # Default to Gemini: try configured model and healthy Flash fallbacks on 503/404
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=15000))
+    last_err: Exception | None = None
+    last_model = DEFAULT_GEMINI_MODEL
+    for model_name in _get_gemini_models_to_try():
+        last_model = model_name
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents="ping",
+            )
+            if resp and resp.text:
+                return True, f"Google Gemini API key verified successfully ({model_name})!"
+            return True, f"Google Gemini API key verified ({model_name})!"
+        except Exception as e:
+            last_err = e
+            if _is_retryable_model_error(e):
+                continue
+            return False, _format_gemini_error(e, model_name)
+
+    return False, _format_gemini_error(last_err or RuntimeError("Unknown error"), last_model)
 
 
 def _call_groq(user_prompt: str, api_key: str) -> str:
@@ -225,27 +417,35 @@ def _call_gemini(
     user_prompt: str,
     api_key: str,
 ) -> str:
-    model_name = _get_gemini_model()
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=45000))
     with open(image_path, "rb") as f:
         image_bytes = f.read()
 
-    try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type=image_mime),
-                user_prompt,
-            ],
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
-        return (response.text or "").strip()
-    except Exception as e:
-        raise RuntimeError(_format_gemini_error(e, model_name)) from e
+    last_err: Exception | None = None
+    last_model = DEFAULT_GEMINI_MODEL
+    for model_name in _get_gemini_models_to_try():
+        last_model = model_name
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type=image_mime),
+                    user_prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            return (response.text or "").strip()
+        except Exception as e:
+            last_err = e
+            if _is_retryable_model_error(e):
+                continue
+            raise RuntimeError(_format_gemini_error(e, model_name)) from e
+
+    raise RuntimeError(_format_gemini_error(last_err or RuntimeError("Unknown error"), last_model))
 
 
 def generate_annotations(
@@ -296,19 +496,28 @@ def generate_annotations(
             transcript_lines_list.append(f"[{seg.start:.2f}s - {seg.end:.2f}s] {seg.text}")
     transcript_lines = "\n".join(transcript_lines_list)
 
-    layout_hint = _analyze_image_whitespace(image_path)
+    blank_rect, occ_grid, layout_hint = _analyze_slide_regions(image_path)
     layout_block = f"\nIMAGE LAYOUT ANALYSIS:\n{layout_hint}\n"
 
-    user_prompt = f"""Analyze this educational slide image ({image_width}x{image_height}px) and the teacher's timestamped audio transcript (total duration: {audio_duration:.2f}s).
+    full_transcript_text = " ".join(seg.text for seg in transcript)
+    base_prompt = f"""Analyze this educational slide image ({image_width}x{image_height}px) and the teacher's timestamped audio transcript (total duration: {audio_duration:.2f}s).
 {layout_block}
 TEACHER TRANSCRIPT:
 {transcript_lines}
 
 TASKS:
-1. Examine the slide: What is the subject and topic? Where is the printed question located?
-2. Examine the teacher's explanation: What are the key mathematical formulas, chemical equations, given values, intermediate steps, and final answer?
-3. Generate synchronized annotations that appear in real time as the teacher speaks each step.
-4. If there is a final answer or selected option (e.g. Option A/B/C/D), circle it on the slide or highlight it at the exact moment the teacher says it!
+1. Examine the slide and transcript to understand the complete problem, subject, given values, formula, and goal.
+2. Generate a COMPLETE classroom-board solution as a sequence of separate annotation steps.
+3. NEVER skip intermediate steps! Break multi-stage calculations into individual atomic steps:
+   - Step 1: Given values / points / parameters
+   - Step 2: Governing formula / theorem
+   - Step 3: Variable / coordinate identification (e.g., x₁ = ..., y₁ = ..., x₂ = ..., y₂ = ...)
+   - Step 4: Substitution of values into the formula
+   - Steps 5..N-1: EVERY individual arithmetic or algebraic calculation on its OWN separate line (e.g., subtraction, squaring, addition, square root)
+   - Final Step: Final answer with correct units!
+4. If the teacher skips an obvious arithmetic step in speech, still write that intermediate step in its proper place.
+5. Give each step a sequential `stepLabel` ("Step 1: ...", "Step 2: ...") and a distinct, strictly increasing `startTime` aligned with the audio.
+6. If there is a printed MCQ option (A/B/C/D) on the slide, you may add ONE `circle` directly on that printed option. Never place circles in empty space.
 
 Output JSON with this exact schema:
 {{
@@ -327,78 +536,104 @@ Output JSON with this exact schema:
       "startTime": 1.2,
       "endTime": 3.8,
       "color": "#1d4ed8",
-      "fontSize": 22,
+      "fontSize": 20,
       "strokeWidth": 3,
-      "stepLabel": "Step 1: Formula"
+      "stepLabel": "Step 1: Given"
     }}
   ]
 }}"""
 
-    if is_groq:
-        raw_text = _call_groq(user_prompt, api_key)
-    else:
-        raw_text = _call_gemini(image_path, image_mime, user_prompt, api_key)
+    def _parse_raw_annotations(raw_text: str) -> Tuple[List[AnnotationItem], str]:
+        if not raw_text:
+            raise RuntimeError("The AI model returned an empty response. Please verify the prompt and API key.")
+        s_idx = raw_text.find("{")
+        e_idx = raw_text.rfind("}")
+        if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+            raw_text = raw_text[s_idx : e_idx + 1]
+        data = json.loads(raw_text)
+        notes = str(data.get("layout_notes", ""))
+        raw_items = data.get("annotations", [])
+        parsed: List[AnnotationItem] = []
+        for idx, item in enumerate(raw_items):
+            try:
+                ann_type = AnnotationType(str(item.get("type", "text")).lower())
+                content = str(item.get("content", "") or "")
+                if ann_type == AnnotationType.TEXT and any(token in content for token in ["\\frac", "\\sqrt", "\\int", "\\sum", "d =", "x^", "y^", "u ="]):
+                    ann_type = AnnotationType.EQUATION
+                if ann_type == AnnotationType.EQUATION:
+                    content = _strip_latex_delimiters(content)
+                elif ann_type == AnnotationType.DIAGRAM:
+                    content = _sanitize_svg_content(content)
 
-    if not raw_text:
-        raise RuntimeError("The AI model returned an empty response. Please verify the prompt and API key.")
+                x = max(0.0, min(98.0, float(item.get("x", 54.0))))
+                y = max(0.0, min(98.0, float(item.get("y", 18.0 + idx * 8.0))))
+                width = item.get("width")
+                height = item.get("height")
+                x2 = item.get("x2")
+                y2 = item.get("y2")
 
-    start_idx = raw_text.find("{")
-    end_idx = raw_text.rfind("}")
-    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-        raw_text = raw_text[start_idx : end_idx + 1]
+                start_t = max(0.0, min(max(0.0, audio_duration - 0.5), float(item.get("startTime", 0.0))))
+                end_t = float(item.get("endTime", start_t + 2.0))
+                if end_t <= start_t:
+                    end_t = min(audio_duration, start_t + 1.5)
+                end_t = min(audio_duration, end_t)
+                if end_t <= start_t:
+                    start_t = max(0.0, end_t - 0.5)
 
-    data = json.loads(raw_text)
-    layout_notes = str(data.get("layout_notes", ""))
-    raw_annotations = data.get("annotations", [])
-
-    cleaned: List[AnnotationItem] = []
-    for idx, item in enumerate(raw_annotations):
-        try:
-            ann_type = AnnotationType(str(item.get("type", "text")).lower())
-            content = str(item.get("content", "") or "")
-            if ann_type == AnnotationType.TEXT and any(token in content for token in ["\\frac", "\\sqrt", "\\int", "\\sum", "d =", "x^", "y^", "u ="]):
-                ann_type = AnnotationType.EQUATION
-            if ann_type == AnnotationType.EQUATION:
-                content = _strip_latex_delimiters(content)
-            elif ann_type == AnnotationType.DIAGRAM:
-                content = _sanitize_svg_content(content)
-
-            x = max(0.0, min(98.0, float(item.get("x", 54.0))))
-            y = max(0.0, min(98.0, float(item.get("y", 18.0 + idx * 8.0))))
-            width = item.get("width")
-            height = item.get("height")
-            x2 = item.get("x2")
-            y2 = item.get("y2")
-
-            start_t = max(0.0, min(max(0.0, audio_duration - 0.5), float(item.get("startTime", 0.0))))
-            end_t = float(item.get("endTime", start_t + 2.0))
-            if end_t <= start_t:
-                end_t = min(audio_duration, start_t + 1.5)
-            end_t = min(audio_duration, end_t)
-            if end_t <= start_t:
-                start_t = max(0.0, end_t - 0.5)
-
-            cleaned.append(
-                AnnotationItem(
-                    id=str(item.get("id") or f"ann_{idx + 1}"),
-                    type=ann_type,
-                    content=content,
-                    x=round(x, 2),
-                    y=round(y, 2),
-                    width=round(max(1.0, min(100.0, float(width))), 2) if width is not None else 32.0,
-                    height=round(max(1.0, min(100.0, float(height))), 2) if height is not None else 6.0,
-                    x2=round(max(0.0, min(100.0, float(x2))), 2) if x2 is not None else None,
-                    y2=round(max(0.0, min(100.0, float(y2))), 2) if y2 is not None else None,
-                    startTime=round(start_t, 2),
-                    endTime=round(end_t, 2),
-                    color=str(item.get("color") or "#1d4ed8"),
-                    fontSize=max(12.0, min(64.0, float(item.get("fontSize") or 22.0))),
-                    strokeWidth=max(1.5, min(16.0, float(item.get("strokeWidth") or 3.0))),
-                    stepLabel=item.get("stepLabel") or f"Step {idx + 1}",
+                parsed.append(
+                    AnnotationItem(
+                        id=str(item.get("id") or f"ann_{idx + 1}"),
+                        type=ann_type,
+                        content=content,
+                        x=round(x, 2),
+                        y=round(y, 2),
+                        width=round(max(1.0, min(100.0, float(width))), 2) if width is not None else 32.0,
+                        height=round(max(1.0, min(100.0, float(height))), 2) if height is not None else 6.0,
+                        x2=round(max(0.0, min(100.0, float(x2))), 2) if x2 is not None else None,
+                        y2=round(max(0.0, min(100.0, float(y2))), 2) if y2 is not None else None,
+                        startTime=round(start_t, 2),
+                        endTime=round(end_t, 2),
+                        color=str(item.get("color") or "#1d4ed8"),
+                        fontSize=max(12.0, min(64.0, float(item.get("fontSize") or 20.0))),
+                        strokeWidth=max(1.5, min(16.0, float(item.get("strokeWidth") or 3.0))),
+                        stepLabel=item.get("stepLabel") or f"Step {idx + 1}",
+                    )
                 )
-            )
-        except Exception:
-            continue
+            except Exception:
+                continue
+        return parsed, notes
 
-    cleaned.sort(key=lambda a: a.startTime)
-    return cleaned, layout_notes
+    # Intermediate-step validation & automatic retry loop (up to 3 attempts)
+    best_cleaned: List[AnnotationItem] = []
+    best_notes = ""
+    correction_feedback = ""
+
+    for attempt in range(3):
+        prompt_to_send = base_prompt
+        if correction_feedback:
+            prompt_to_send = (
+                f"{base_prompt}\n\n"
+                f"CRITICAL CORRECTION REQUIRED (Attempt {attempt + 1}):\n"
+                f"{correction_feedback}\n"
+                f"Regenerate the JSON with EVERY intermediate step as its own separate annotation object."
+            )
+
+        raw_text = (
+            _call_groq(prompt_to_send, api_key)
+            if is_groq
+            else _call_gemini(image_path, image_mime, prompt_to_send, api_key)
+        )
+        parsed, notes = _parse_raw_annotations(raw_text)
+        if len(parsed) >= len(best_cleaned):
+            best_cleaned = parsed
+            best_notes = notes
+
+        is_valid, reason = _validate_pedagogical_steps(parsed, full_transcript_text)
+        if is_valid:
+            best_cleaned = parsed
+            best_notes = notes
+            break
+        correction_feedback = reason
+
+    final_annotations = _layout_and_sanitize_annotations(best_cleaned, blank_rect, occ_grid, audio_duration)
+    return final_annotations, best_notes

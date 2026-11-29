@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   KeyRound,
@@ -11,7 +11,7 @@ import {
   EyeOff,
   ShieldCheck,
 } from 'lucide-react';
-import { apiUrl } from '../api';
+import { apiUrl, parseJsonResponse } from '../api';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -40,6 +40,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      setProvider(activeProvider);
+      setStatus(null);
+    }
+  }, [isOpen, activeProvider]);
+
   if (!isOpen) return null;
 
   const handleSave = async (e: React.FormEvent) => {
@@ -57,12 +64,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Failed to validate API key.');
-      }
+      const data = await parseJsonResponse<{
+        gemini_configured: boolean;
+        groq_configured: boolean;
+        active_provider: 'gemini' | 'groq';
+        message: string;
+      }>(res);
 
-      setStatus({ type: 'success', text: data.message });
+      setStatus({ type: 'success', text: data.message || 'API configuration verified and saved.' });
       setApiKey('');
       onSaved({
         gemini_configured: data.gemini_configured,
@@ -72,7 +81,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } catch (err: unknown) {
       setStatus({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Validation failed.',
+        text: err instanceof Error ? err.message : 'Failed to reach backend server.',
       });
     } finally {
       setSaving(false);

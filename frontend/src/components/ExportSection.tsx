@@ -11,7 +11,7 @@ import {
   Settings2,
 } from 'lucide-react';
 import { AnnotationItem, ExportResponse } from '../types';
-import { apiUrl } from '../api';
+import { apiUrl, parseJsonResponse } from '../api';
 
 interface ExportSectionProps {
   jobId: string;
@@ -47,19 +47,7 @@ export const ExportSection: React.FC<ExportSectionProps> = ({
         }),
       });
 
-      if (!res.ok) {
-        const rawText = await res.text();
-        let detail = `Export failed (${res.status})`;
-        try {
-          const errData = JSON.parse(rawText);
-          if (errData.detail) detail = errData.detail;
-        } catch {
-          if (rawText.trim()) detail = `${detail}: ${rawText.slice(0, 200)}`;
-        }
-        throw new Error(detail);
-      }
-
-      const data: ExportResponse = await res.json();
+      const data = await parseJsonResponse<ExportResponse>(res);
       if (!data.video_url || data.file_size_bytes <= 0) {
         throw new Error('Rendered video file is empty or missing.');
       }

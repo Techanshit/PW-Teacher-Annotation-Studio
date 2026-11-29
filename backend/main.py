@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
@@ -42,6 +43,14 @@ app.add_middleware(
 )
 
 app.mount("/jobs", StaticFiles(directory=str(JOBS_DIR)), name="jobs")
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Server error ({type(exc).__name__}): {str(exc)[:250]}"},
+    )
 
 ALLOWED_IMAGE_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg"}
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".webm"}
@@ -144,36 +153,44 @@ def get_settings():
 
 @app.post("/api/validate-key", response_model=ValidateKeyResponse)
 async def validate_key_endpoint(req: ValidateKeyRequest):
-    valid, msg = await asyncio.to_thread(validate_api_key, req.provider, req.api_key)
-    return ValidateKeyResponse(valid=valid, provider=req.provider, message=msg)
+    try:
+        valid, msg = await asyncio.to_thread(validate_api_key, req.provider, req.api_key)
+        return ValidateKeyResponse(valid=valid, provider=req.provider, message=msg)
+    except Exception as e:
+        return ValidateKeyResponse(valid=False, provider=req.provider, message=f"Validation error: {e}")
 
 
 @app.post("/api/settings", response_model=SettingsResponse)
 async def save_settings(req: SettingsRequest):
-    key = req.api_key.strip()
-    provider = req.provider.lower().strip()
-    if provider not in {"gemini", "groq"}:
-        raise HTTPException(status_code=400, detail="Provider must be 'gemini' or 'groq'.")
+    try:
+        key = req.api_key.strip()
+        provider = req.provider.lower().strip()
+        if provider not in {"gemini", "groq"}:
+            raise HTTPException(status_code=400, detail="Provider must be 'gemini' or 'groq'.")
 
-    if key:
-        valid, msg = await asyncio.to_thread(validate_api_key, provider, key)
-        if not valid:
-            raise HTTPException(status_code=400, detail=msg)
-        if provider == "gemini":
-            _update_env_file({"GEMINI_API_KEY": key, "ACTIVE_AI_PROVIDER": "gemini"})
+        if key:
+            valid, msg = await asyncio.to_thread(validate_api_key, provider, key)
+            if not valid:
+                raise HTTPException(status_code=400, detail=msg)
+            if provider == "gemini":
+                _update_env_file({"GEMINI_API_KEY": key, "ACTIVE_AI_PROVIDER": "gemini"})
+            else:
+                _update_env_file({"GROQ_API_KEY": key, "ACTIVE_AI_PROVIDER": "groq"})
         else:
-            _update_env_file({"GROQ_API_KEY": key, "ACTIVE_AI_PROVIDER": "groq"})
-    else:
-        _update_env_file({"ACTIVE_AI_PROVIDER": provider})
+            _update_env_file({"ACTIVE_AI_PROVIDER": provider})
 
-    gem_ok = _is_key_set(os.getenv("GEMINI_API_KEY", ""), "your_gemini_api_key_here")
-    groq_ok = _is_key_set(os.getenv("GROQ_API_KEY", ""), "your_groq_api_key_here")
-    return SettingsResponse(
-        gemini_configured=gem_ok,
-        groq_configured=groq_ok,
-        active_provider=provider,
-        message=f"{provider.capitalize()} configuration verified and saved securely.",
-    )
+        gem_ok = _is_key_set(os.getenv("GEMINI_API_KEY", ""), "your_gemini_api_key_here")
+        groq_ok = _is_key_set(os.getenv("GROQ_API_KEY", ""), "your_groq_api_key_here")
+        return SettingsResponse(
+            gemini_configured=gem_ok,
+            groq_configured=groq_ok,
+            active_provider=provider,
+            message=f"{provider.capitalize()} configuration verified and saved securely.",
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
 
 @app.post("/api/process", response_model=ProcessResponse)

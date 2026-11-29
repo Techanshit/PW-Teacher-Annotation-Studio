@@ -13,7 +13,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { ProcessResponse } from '../types';
-import { apiUrl } from '../api';
+import { apiUrl, parseJsonResponse } from '../api';
 
 interface UploadSectionProps {
   geminiConfigured: boolean;
@@ -134,19 +134,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
         signal: controller.signal,
       });
 
-      if (!res.ok) {
-        const rawText = await res.text();
-        let detail = `Server error (${res.status})`;
-        try {
-          const errData = JSON.parse(rawText);
-          if (errData.detail) detail = errData.detail;
-        } catch {
-          if (rawText.trim()) detail = `${detail}: ${rawText.slice(0, 200)}`;
-        }
-        throw new Error(detail);
-      }
-
-      const data: ProcessResponse = await res.json();
+      const data = await parseJsonResponse<ProcessResponse>(res);
       onProcessed(data);
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
