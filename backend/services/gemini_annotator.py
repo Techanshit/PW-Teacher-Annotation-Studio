@@ -11,7 +11,7 @@ from PIL import Image
 
 from models import AnnotationItem, AnnotationType, TranscriptSegment
 
-SYSTEM_INSTRUCTION = """You are an expert classroom teacher and digital whiteboard educator.
+SYSTEM_INSTRUCTION = r"""You are an expert classroom teacher and digital whiteboard educator.
 Your mission is to inspect ANY educational question slide/image and a teacher's timestamped audio transcript across any subject (Mathematics, Physics, Chemistry, Biology, etc.), and generate a COMPLETE, step-by-step teacher handwriting solution synchronized with the teacher's voice.
 
 CRITICAL RULE — NEVER SKIP INTERMEDIATE STEPS:
@@ -314,6 +314,8 @@ def _is_retryable_model_error(e: Exception) -> bool:
         tok in lower
         for tok in [
             "503",
+            "504",
+            "deadline_exceeded",
             "unavailable",
             "high demand",
             "404",
@@ -603,12 +605,12 @@ Output JSON with this exact schema:
                 continue
         return parsed, notes
 
-    # Intermediate-step validation & automatic retry loop (up to 3 attempts)
+    # Intermediate-step validation & automatic retry loop (max 2 attempts to stay fast on cloud)
     best_cleaned: List[AnnotationItem] = []
     best_notes = ""
     correction_feedback = ""
 
-    for attempt in range(3):
+    for attempt in range(2):
         prompt_to_send = base_prompt
         if correction_feedback:
             prompt_to_send = (
@@ -618,12 +620,18 @@ Output JSON with this exact schema:
                 f"Regenerate the JSON with EVERY intermediate step as its own separate annotation object."
             )
 
-        raw_text = (
-            _call_groq(prompt_to_send, api_key)
-            if is_groq
-            else _call_gemini(image_path, image_mime, prompt_to_send, api_key)
-        )
-        parsed, notes = _parse_raw_annotations(raw_text)
+        try:
+            raw_text = (
+                _call_groq(prompt_to_send, api_key)
+                if is_groq
+                else _call_gemini(image_path, image_mime, prompt_to_send, api_key)
+            )
+            parsed, notes = _parse_raw_annotations(raw_text)
+        except Exception as retry_err:
+            if attempt > 0 and best_cleaned:
+                break
+            raise retry_err
+
         if len(parsed) >= len(best_cleaned):
             best_cleaned = parsed
             best_notes = notes

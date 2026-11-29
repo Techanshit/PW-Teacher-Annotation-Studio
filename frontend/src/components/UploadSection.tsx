@@ -139,6 +139,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
         setError('Processing cancelled.');
+      } else if (err instanceof TypeError && err.message.toLowerCase().includes('fetch')) {
+        setError(
+          'Could not reach the backend server (network/timeout error). If using Render free tier, the server may be waking up or restarting — please wait 15 seconds and try again.'
+        );
       } else {
         setError(err instanceof Error ? err.message : 'Failed to process lesson materials.');
       }

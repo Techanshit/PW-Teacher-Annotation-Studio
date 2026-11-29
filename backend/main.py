@@ -1,10 +1,17 @@
 import asyncio
 import json
+import logging
 import os
 import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("pw_studio.api")
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -156,7 +163,10 @@ def _update_env_file(updates: dict[str, str]):
 def get_settings():
     gem_ok = _is_key_set(os.getenv("GEMINI_API_KEY", ""), "your_gemini_api_key_here")
     groq_ok = _is_key_set(os.getenv("GROQ_API_KEY", ""), "your_groq_api_key_here")
-    active = os.getenv("ACTIVE_AI_PROVIDER", "gemini" if gem_ok else ("groq" if groq_ok else "gemini"))
+    default_active = "gemini" if gem_ok else ("groq" if groq_ok else "gemini")
+    active = os.getenv("ACTIVE_AI_PROVIDER", "").strip().lower()
+    if active not in {"gemini", "groq"} or (active == "gemini" and not gem_ok and groq_ok) or (active == "groq" and not groq_ok and gem_ok):
+        active = default_active
     return SettingsResponse(
         gemini_configured=gem_ok,
         groq_configured=groq_ok,
@@ -241,10 +251,21 @@ async def process_upload(
             image_width, image_height = img.size
 
         image_mime = "image/png" if image_filename.endswith(".png") else "image/jpeg"
+        chosen_provider = provider or os.getenv("ACTIVE_AI_PROVIDER", "gemini")
+        logger.info(
+            "[process] job=%s image=%dx%d audio=%s provider=%s",
+            job_id,
+            image_width,
+            image_height,
+            audio_filename,
+            chosen_provider,
+        )
 
         transcript, full_transcript, audio_duration = await asyncio.to_thread(
             transcribe_audio, str(audio_path)
         )
+        logger.info("[process] job=%s transcribed duration=%.2fs segments=%d", job_id, audio_duration, len(transcript))
+
         annotations, layout_notes = await asyncio.to_thread(
             generate_annotations,
             image_path=str(image_path),
@@ -254,8 +275,9 @@ async def process_upload(
             audio_duration=audio_duration,
             transcript=transcript,
             api_key_override=gemini_api_key,
-            preferred_provider=provider or os.getenv("ACTIVE_AI_PROVIDER", "gemini"),
+            preferred_provider=chosen_provider,
         )
+        logger.info("[process] job=%s generated %d annotations", job_id, len(annotations))
 
         job_meta = {
             "job_id": job_id,
@@ -286,10 +308,10 @@ async def process_upload(
             layout_notes=layout_notes,
         )
     except ValueError as e:
+        logger.warning("[process] job=%s validation error: %s", job_id, e)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        logger.exception("[process] job=%s failed unexpectedly", job_id)
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
 
